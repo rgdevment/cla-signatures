@@ -102,4 +102,78 @@ same "the comment names an account by mention" "$(grep -c '^- @alice$' <<< "$sai
 same "an address is never mentioned as a login" "$(grep -c '@bot@tool' <<< "$said")" 0
 same "the phrase is quoted" "$(grep -c '^> I sign$' <<< "$said")" 1
 
+MINIMUM_VERSION=
+same "with no minimum, an unversioned signature still counts" \
+  "$(standing '{"signedContributors": [{"id": 42}]}' 42)" signed
+same "and nobody who never signed is let through" \
+  "$(standing '{"signedContributors": [{"id": 42}]}' 7)" unsigned
+
+MINIMUM_VERSION=1.6
+ledger_mixed='{"signedContributors": [
+  {"id": 42},
+  {"id": 43, "version": "1.3"},
+  {"id": 44, "version": "1.3"}, {"id": 44, "version": "1.6"},
+  {"id": 45, "version": "1.10"},
+  {"id": 46, "version": "1.9"}, {"id": 46, "version": "1.5"}]}'
+same "an unversioned signature is older than any minimum" "$(standing "$ledger_mixed" 42)" $'outdated\tlegacy'
+same "a version below the minimum is outdated" "$(standing "$ledger_mixed" 43)" $'outdated\t1.3'
+same "a newer signature beside an old one counts" "$(standing "$ledger_mixed" 44)" signed
+same "versions compare as numbers, so 1.10 is above 1.6" "$(standing "$ledger_mixed" 45)" signed
+same "the highest of several old versions is named" \
+  "$(MINIMUM_VERSION=2.0 standing "$ledger_mixed" 46)" $'outdated\t1.9'
+
+owe_mixed=$(unsigned "$ledger_mixed" <<< "$(printf '%s\n' \
+  $'account\t42\tolduser' $'account\t43\tthree' $'account\t44\tsix' $'account\t7\talice')")
+same "who still owes, with the version each one signed" "$owe_mixed" "$(printf '%s\n' \
+  $'account\t42\tolduser\tlegacy' \
+  $'account\t43\tthree\t1.3' \
+  $'account\t7\talice')"
+same "an old signature makes the status required" "$(status_of "$owe_mixed")" required
+same "required wins over someone who never signed" \
+  "$(status_of "$(printf '%s\n' $'account\t7\talice' $'account\t43\tthree\t1.3')")" required
+same "only people who never signed make it pending" "$(status_of $'account\t7\talice')" pending
+same "nobody owing makes it signed" "$(status_of "")" signed
+
+CURRENT=1.7
+said=$(worded "$owe_mixed")
+same "an old signature is told which version it signed" \
+  "$(grep -c '^- @three signed version 1.3; version 1.6 changed what the signature grants and needs a new one. The same comment signs it.$' <<< "$said")" 1
+same "an unversioned one is told it signed an earlier version" "$(grep -c '^- @olduser signed an earlier version; ' <<< "$said")" 1
+same "someone who never signed is still named plainly" "$(grep -c '^- @alice$' <<< "$said")" 1
+
+same "the version is read from the agreement's header" \
+  "$(printf '# CLA\n\nCoPanda Individual Contributor License Agreement, version 1.6.\n\nA later version 2.0 is mentioned.\n' | version_in)" 1.6
+same "a document with no version reads as none" "$(printf '# CLA\n' | version_in)" ""
+versioned 1.6 && a=yes || a=no
+same "a dotted number is a version" "$a" yes
+versioned v1.6 && a=yes || a=no
+same "a leading v is not" "$a" no
+versioned 1 && a=yes || a=no
+same "a bare number is not" "$a" no
+
+GITHUB_REPOSITORY=owner/repo
+gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement, version 1.6.\n' | base64 | fold -w 60)"; }
+same "the version and the text's fingerprint come from the document" \
+  "$(DOCUMENT_PATH=CLA.md current_version)" $'1.6\tf00d'
+same "no document gives nothing to record" "$(DOCUMENT_PATH= current_version)" ""
+gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement.\n' | base64)"; }
+DOCUMENT_PATH=CLA.md current_version > /dev/null 2>&1 && a=yes || a=no
+same "a document that names no version is refused" "$a" no
+unset -f gh
+
+MINIMUM_VERSION=
+versions_hold "" 2> /dev/null && a=yes || a=no
+same "no minimum needs no version" "$a" yes
+MINIMUM_VERSION=1.6
+versions_hold 1.7 2> /dev/null && a=yes || a=no
+same "a minimum at or below the current version holds" "$a" yes
+versions_hold 1.5 2> /dev/null && a=yes || a=no
+same "a minimum above the current version is refused" "$a" no
+versions_hold "" 2> /dev/null && a=yes || a=no
+same "a minimum without a document to read is refused" "$a" no
+MINIMUM_VERSION=v1.6
+versions_hold 1.7 2> /dev/null && a=yes || a=no
+same "a minimum that is not a version is refused" "$a" no
+MINIMUM_VERSION=
+
 exit $failed

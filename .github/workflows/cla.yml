@@ -32,6 +32,18 @@ on:
       all-signed-message:
         type: string
         default: All contributors have signed the CLA. Thanks!
+      document-path:
+        description: The CLA in this repository, whose first «version X.Y» on the default branch is the one signed.
+        type: string
+        default: ""
+      minimum-version:
+        description: The oldest signed version that still counts; an older or unversioned signature is asked again.
+        type: string
+        default: ""
+    outputs:
+      status:
+        description: signed, pending when someone never signed, or required when a signature is too old.
+        value: ${{ jobs.signature.outputs.status }}
     secrets:
       signatures-token:
         description: Fine-grained token with contents write on rgdevment/cla-signatures and nothing else.
@@ -51,7 +63,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: write
+      contents: read
       pull-requests: write
+    outputs:
+      status: ${{ steps.cla.outputs.status }}
     steps:
       - id: cla
         env:
@@ -64,6 +79,8 @@ jobs:
           SIGN_PHRASE: ${{ inputs.sign-phrase }}
           NOT_SIGNED: ${{ inputs.not-signed-message }}
           ALL_SIGNED: ${{ inputs.all-signed-message }}
+          DOCUMENT_PATH: ${{ inputs.document-path }}
+          MINIMUM_VERSION: ${{ inputs.minimum-version }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit 2> /dev/null || true
@@ -93,6 +110,57 @@ jobs:
             jq '.content | gsub("\n"; "") | @base64d | fromjson'
           }
 
+          versioned() {
+            [[ ${1:-} =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          }
+
+          version_in() {
+            grep -oE 'version [0-9]+(\.[0-9]+)+' | head -n 1 | cut -d' ' -f2
+          }
+
+          current_version() {
+            local file found
+            [ -n "${DOCUMENT_PATH:-}" ] || return 0
+            file=$(gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT_PATH") || file='{}'
+            found=$(jq -r '(.content // "") | gsub("\n"; "") | @base64d' <<< "$file" | version_in) || true
+            if ! versioned "$found"; then
+              printf '::error::%s names no «version X.Y» to sign\n' "$DOCUMENT_PATH" >&2
+              return 1
+            fi
+            printf '%s\t%s\n' "$found" "$(jq -r '.sha // ""' <<< "$file")"
+          }
+
+          versions_hold() {
+            local current=$1 minimum=${MINIMUM_VERSION:-}
+            [ -n "$minimum" ] || return 0
+            if ! versioned "$minimum"; then
+              printf '::error::minimum-version %s is not a version like 1.6\n' "$minimum" >&2
+              return 1
+            fi
+            if [ -z "$current" ]; then
+              printf '::error::minimum-version needs document-path, to know which version is signed\n' >&2
+              return 1
+            fi
+            if ! jq -en --arg c "$current" --arg m "$minimum" \
+              '($c | split(".") | map(tonumber)) >= ($m | split(".") | map(tonumber))' > /dev/null; then
+              printf '::error::minimum-version %s is above %s, the version in %s\n' \
+                "$minimum" "$current" "$DOCUMENT_PATH" >&2
+              return 1
+            fi
+          }
+
+          standing() {
+            jq -r --argjson id "$2" --arg minimum "${MINIMUM_VERSION:-}" '
+              def number: split(".") | map(tonumber);
+              [.signedContributors[] | select(.id == $id)] as $mine
+              | if ($mine | length) == 0 then "unsigned"
+                elif $minimum == "" then "signed"
+                elif any($mine[]; (.version // "") != "" and (.version | number) >= ($minimum | number))
+                then "signed"
+                else "outdated\t" + ([$mine[] | .version // empty] | sort_by(number) | last // "legacy")
+                end' <<< "$1"
+          }
+
           allowed() {
             local login=$1 pattern
             local IFS=,
@@ -113,15 +181,17 @@ jobs:
 
           # Everyone still owing a signature. An address with no account behind it can never sign.
           unsigned() {
-            local signatures=$1 kind key shown
+            local signatures=$1 kind key shown found signed
             while IFS=$'\t' read -r kind key shown; do
               [ -n "$kind" ] || continue
+              signed=
               if [ "$kind" = account ]; then
                 allowed "$shown" && continue
-                jq -e --argjson id "$key" 'any(.signedContributors[]; .id == $id)' \
-                  <<< "$signatures" > /dev/null && continue
+                found=$(standing "$signatures" "$key")
+                [ "$found" = signed ] && continue
+                [ "$found" = unsigned ] || signed=${found#outdated$'\t'}
               fi
-              printf '%s\t%s\t%s\n' "$kind" "$key" "$shown"
+              printf '%s\t%s\t%s%s\n' "$kind" "$key" "$shown" "${signed:+$'\t'$signed}"
             done
           }
 
@@ -131,11 +201,19 @@ jobs:
           }
 
           worded() {
-            local owe=$1 kind key shown
+            local owe=$1 kind key shown signed
             printf '%s\n%s\n\n> %s\n\nThe CLA: %s\n\nStill to sign:\n' \
               "$marker" "$NOT_SIGNED" "$SIGN_PHRASE" "$DOCUMENT_URL"
-            while IFS=$'\t' read -r kind key shown; do
-              if [ "$kind" = account ]; then
+            while IFS=$'\t' read -r kind key shown signed; do
+              if [ "$kind" = account ] && [ -n "$signed" ]; then
+                if [ "$signed" = legacy ]; then
+                  printf -- '- @%s signed an earlier version; ' "$shown"
+                else
+                  printf -- '- @%s signed version %s; ' "$shown" "$signed"
+                fi
+                printf 'version %s changed what the signature grants and needs a new one. ' "${MINIMUM_VERSION:-}"
+                printf 'The same comment signs it.\n'
+              elif [ "$kind" = account ]; then
                 printf -- '- @%s\n' "$shown"
               else
                 shown=${shown//@/}
@@ -198,9 +276,20 @@ jobs:
             { people <<< "$written"; opener; } | sort -u -t $'\t' -k1,2 | unsigned "$signatures"
           }
 
+          status_of() {
+            if [ -z "$1" ]; then
+              echo signed
+            elif cut -f4 <<< "$1" | grep -q .; then
+              echo required
+            else
+              echo pending
+            fi
+          }
+
           check() {
             local owe
             owe=$(owing)
+            printf 'status=%s\n' "$(status_of "$owe")" >> "${GITHUB_OUTPUT:-/dev/null}"
             if [ -z "$owe" ]; then
               if [ -n "$(ours)" ]; then
                 commented "$(printf '%s\n%s\n' "$marker" "$ALL_SIGNED")"
@@ -209,8 +298,12 @@ jobs:
               return 0
             fi
             commented "$(worded "$owe")"
-            while IFS=$'\t' read -r _ _ shown; do
-              printf '::error::%s has not signed the CLA\n' "$shown"
+            while IFS=$'\t' read -r _ _ shown signed; do
+              if [ -n "$signed" ]; then
+                printf '::error::%s signed an older version of the CLA\n' "$shown"
+              else
+                printf '::error::%s has not signed the CLA\n' "$shown"
+              fi
             done <<< "$owe"
             return 1
           }
@@ -235,22 +328,23 @@ jobs:
 
             entry=$(jq -n --arg name "$login" --argjson id "$id" --argjson comment "$comment" \
               --arg at "$at" --argjson repo "$(jq .repository.id "$GITHUB_EVENT_PATH")" \
-              --argjson pr "$NUMBER" \
+              --argjson pr "$NUMBER" --arg version "${CURRENT:-}" --arg text "${CURRENT_TEXT:-}" \
               '{name: $name, id: $id, comment_id: $comment, created_at: $at, repoId: $repo,
-                pullRequestNo: $pr}')
+                pullRequestNo: $pr}
+                + (if $version == "" then {} else {version: $version} end)
+                + (if $text == "" then {} else {document_sha: $text} end)')
 
             # Two signatures at once race on the file's sha; the one that loses reads it again.
             for attempt in 1 2 3 4 5; do
               file=$(ledger)
               sha=$(jq -r .sha <<< "$file")
-              if decoded <<< "$file" \
-                | jq -e --argjson id "$id" 'any(.signedContributors[]; .id == $id)' > /dev/null; then
+              if [ "$(standing "$(decoded <<< "$file")" "$id")" = signed ]; then
                 break
               fi
               next=$(decoded <<< "$file" | jq --argjson entry "$entry" '.signedContributors += [$entry]')
               if err=$(GH_TOKEN=$SIGNATURES_TOKEN gh api -X PUT \
                 "repos/$SIGNATURES_REPOSITORY/contents/signatures/$PROJECT/v1/cla.json" \
-                -f message="@$login has signed the CLA in $GITHUB_REPOSITORY#$NUMBER" \
+                -f message="@$login has signed ${CURRENT:+version $CURRENT of }the CLA in $GITHUB_REPOSITORY#$NUMBER" \
                 -f content="$(printf '%s\n' "$next" | base64 | tr -d '\n')" \
                 -f sha="$sha" 2>&1 > /dev/null); then
                 say "@$login signed"
@@ -299,6 +393,10 @@ jobs:
 
           main() {
             export GH_TOKEN=$GITHUB_TOKEN
+            local document
+            document=$(current_version)
+            IFS=$'\t' read -r CURRENT CURRENT_TEXT <<< "$document" || true
+            versions_hold "$CURRENT"
             case $GITHUB_EVENT_NAME in
               pull_request_target)
                 NUMBER=$(jq -r .pull_request.number "$GITHUB_EVENT_PATH")
