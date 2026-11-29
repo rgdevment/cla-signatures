@@ -151,10 +151,17 @@ same "a leading v is not" "$a" no
 versioned 1 && a=yes || a=no
 same "a bare number is not" "$a" no
 
+same "the minimum is read from the sentence that names it" \
+  "$(printf 'Agreement, version 1.7.\n\nA signature of version 1.6 or later counts.\n' | minimum_in)" 1.6
+same "a document that names no minimum has none" "$(printf 'Agreement, version 1.7.\n' | minimum_in)" ""
+
 GITHUB_REPOSITORY=owner/repo
+gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement, version 1.7.\n\nA signature of version 1.6 or later counts.\n' | base64 | tr -d '\n')"; }
+same "the version, the text's fingerprint and the minimum come from the document" \
+  "$(DOCUMENT_PATH=CLA.md current_version)" $'1.7\tf00d\t1.6'
 gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement, version 1.6.\n' | base64 | fold -w 60)"; }
-same "the version and the text's fingerprint come from the document" \
-  "$(DOCUMENT_PATH=CLA.md current_version)" $'1.6\tf00d'
+same "with no minimum named, only the version and fingerprint" \
+  "$(DOCUMENT_PATH=CLA.md current_version)" $'1.6\tf00d\t'
 same "no document gives nothing to record" "$(DOCUMENT_PATH= current_version)" ""
 gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement.\n' | base64)"; }
 DOCUMENT_PATH=CLA.md current_version > /dev/null 2>&1 && a=yes || a=no

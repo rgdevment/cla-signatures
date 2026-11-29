@@ -33,11 +33,9 @@ on:
         type: string
         default: All contributors have signed the CLA. Thanks!
       document-path:
-        description: The CLA in this repository, whose first «version X.Y» on the default branch is the one signed.
-        type: string
-        default: ""
-      minimum-version:
-        description: The oldest signed version that still counts; an older or unversioned signature is asked again.
+        description: >-
+          The CLA in this repository. Its first «version X.Y» on the default branch is the one signed, and its
+          first «version X.Y or later» names the oldest signature that still counts; an older one is asked again.
         type: string
         default: ""
     outputs:
@@ -80,7 +78,6 @@ jobs:
           NOT_SIGNED: ${{ inputs.not-signed-message }}
           ALL_SIGNED: ${{ inputs.all-signed-message }}
           DOCUMENT_PATH: ${{ inputs.document-path }}
-          MINIMUM_VERSION: ${{ inputs.minimum-version }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit 2> /dev/null || true
@@ -118,32 +115,37 @@ jobs:
             grep -oE 'version [0-9]+(\.[0-9]+)+' | head -n 1 | cut -d' ' -f2
           }
 
+          minimum_in() {
+            grep -oE 'version [0-9]+(\.[0-9]+)+ or later' | head -n 1 | cut -d' ' -f2
+          }
+
           current_version() {
-            local file found
+            local file text found
             [ -n "${DOCUMENT_PATH:-}" ] || return 0
             file=$(gh api "repos/$GITHUB_REPOSITORY/contents/$DOCUMENT_PATH") || file='{}'
-            found=$(jq -r '(.content // "") | gsub("\n"; "") | @base64d' <<< "$file" | version_in) || true
+            text=$(jq -r '(.content // "") | gsub("\n"; "") | @base64d' <<< "$file") || true
+            found=$(version_in <<< "$text") || true
             if ! versioned "$found"; then
               printf '::error::%s names no «version X.Y» to sign\n' "$DOCUMENT_PATH" >&2
               return 1
             fi
-            printf '%s\t%s\n' "$found" "$(jq -r '.sha // ""' <<< "$file")"
+            printf '%s\t%s\t%s\n' "$found" "$(jq -r '.sha // ""' <<< "$file")" "$(minimum_in <<< "$text" || true)"
           }
 
           versions_hold() {
             local current=$1 minimum=${MINIMUM_VERSION:-}
             [ -n "$minimum" ] || return 0
             if ! versioned "$minimum"; then
-              printf '::error::minimum-version %s is not a version like 1.6\n' "$minimum" >&2
+              printf '::error::the minimum %s in %s is not a version like 1.6\n' "$minimum" "${DOCUMENT_PATH:-}" >&2
               return 1
             fi
             if [ -z "$current" ]; then
-              printf '::error::minimum-version needs document-path, to know which version is signed\n' >&2
+              printf '::error::a minimum needs document-path, to know which version is signed\n' >&2
               return 1
             fi
             if ! jq -en --arg c "$current" --arg m "$minimum" \
               '($c | split(".") | map(tonumber)) >= ($m | split(".") | map(tonumber))' > /dev/null; then
-              printf '::error::minimum-version %s is above %s, the version in %s\n' \
+              printf '::error::the minimum %s is above %s, the version in %s\n' \
                 "$minimum" "$current" "${DOCUMENT_PATH:-}" >&2
               return 1
             fi
@@ -395,7 +397,7 @@ jobs:
             export GH_TOKEN=$GITHUB_TOKEN
             local document
             document=$(current_version)
-            IFS=$'\t' read -r CURRENT CURRENT_TEXT <<< "$document" || true
+            IFS=$'\t' read -r CURRENT CURRENT_TEXT MINIMUM_VERSION <<< "$document" || true
             versions_hold "$CURRENT"
             case $GITHUB_EVENT_NAME in
               pull_request_target)
