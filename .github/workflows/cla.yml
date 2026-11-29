@@ -144,7 +144,7 @@ jobs:
             if ! jq -en --arg c "$current" --arg m "$minimum" \
               '($c | split(".") | map(tonumber)) >= ($m | split(".") | map(tonumber))' > /dev/null; then
               printf '::error::minimum-version %s is above %s, the version in %s\n' \
-                "$minimum" "$current" "$DOCUMENT_PATH" >&2
+                "$minimum" "$current" "${DOCUMENT_PATH:-}" >&2
               return 1
             fi
           }
