@@ -162,7 +162,7 @@ same "the version, the text's fingerprint and the minimum come from the document
 gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement, version 1.6.\n' | base64 | fold -w 60)"; }
 same "with no minimum named, only the version and fingerprint" \
   "$(DOCUMENT_PATH=CLA.md current_version)" $'1.6\tf00d\t'
-same "no document gives nothing to record" "$(DOCUMENT_PATH= current_version)" ""
+same "no document gives nothing to record" "$(DOCUMENT_PATH='' current_version)" ""
 gh() { printf '{"content": "%s", "sha": "f00d"}' "$(printf 'Agreement.\n' | base64)"; }
 DOCUMENT_PATH=CLA.md current_version > /dev/null 2>&1 && a=yes || a=no
 same "a document that names no version is refused" "$a" no
